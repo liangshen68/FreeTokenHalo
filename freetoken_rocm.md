@@ -459,7 +459,7 @@ python -m pytest -q tests/kernels
 Result:
 
 ```text
-191 passed, 18 skipped
+198 passed, 18 skipped
 ```
 
 ### Engine Suite
@@ -471,7 +471,7 @@ python -m pytest -q tests/engine
 Result:
 
 ```text
-100 passed
+101 passed
 ```
 
 ### ROCm Runtime-JIT Regression Tests
@@ -612,6 +612,334 @@ Result:
 ```text
 22 passed, 2 skipped
 ```
+
+## Strix Halo Decode Kernel Optimization
+
+After the initial ROCm bring-up, the decode path for
+`Qwen3.6-35B-A3B` was profiled and tuned specifically for the local
+Radeon 8060S / `gfx1151` target. All optimized dispatches are restricted to
+`gfx1151`; CUDA and other ROCm architectures retain their previous behavior.
+
+### Hardware And Software Target
+
+```text
+GPU: Radeon 8060S Graphics (AMD Strix Halo)
+GCN architecture: gfx1151
+compute units: 20
+wavefront size: 32
+PyTorch: 2.11.0+rocm7.2
+Triton: 3.6.0
+free unified GPU memory before model load: about 98 GiB
+```
+
+`python/freetoken/kernel/backend.py` now exposes cached `rocm_arch()` and
+`is_amd_strix_halo()` helpers. Kernel selection uses the actual GCN architecture
+name rather than treating PyTorch's CUDA-compatible `(11, 5)` capability tuple
+as an NVIDIA compute capability.
+
+### Model Shape Map
+
+The tuning workload was derived from the checkpoint configuration rather than
+generic square GEMMs:
+
+```text
+layers: 40
+hidden size: 2048
+experts: 256
+experts selected per token: 8
+MoE intermediate size: 512
+Gated DeltaNet layers: 30
+full-attention layers: 10
+attention query heads: 16
+attention KV heads: 2
+attention head dimension: 256
+GDN key heads: 16
+GDN value heads: 32
+GDN key/value head dimension: 128
+vocabulary size: 248320
+checkpoint dtype: bfloat16
+```
+
+### Baseline
+
+The pre-optimization real-weight server was benchmarked after warmup with fixed
+64-token, ignore-EOS requests:
+
+```text
+single request wall time: 6.921846 s
+single requested throughput: about 9.1 token/s
+
+four concurrent requests wall time: 7.441456 s
+four-request aggregate requested throughput: 34.402 token/s
+```
+
+### Resident MoE Expert Kernels
+
+The resident bf16 MoE implementation had two available execution strategies:
+
+- grouped/padded expert GEMMs
+- one decode program per token/expert/output tile
+
+The original decode configuration was not suitable for gfx1151. A full sweep of
+output tile, reduction tile, and warp count selected:
+
+```python
+BLOCK_SIZE_N = 8
+BLOCK_SIZE_K = 512
+num_warps = 8
+```
+
+Measured kernel times for the complete two-projection expert operation were:
+
+```text
+tokens   grouped path   tuned decode   speedup
+1        1.806 ms       0.565 ms       3.20x
+2        2.904 ms       0.792 ms       3.67x
+4        3.669 ms       1.191 ms       3.08x
+8        4.860 ms       2.038 ms       2.38x
+16       6.840 ms       3.433 ms       1.99x
+32       9.532 ms       6.024 ms       1.58x
+64       11.440 ms      8.754 ms       1.31x
+128      12.292 ms      14.221 ms      0.86x
+```
+
+`FusedMoe` therefore dispatches to the tuned decode path on gfx1151 when the
+flattened token count is at most 64 and retains the grouped path above that
+crossover. The previous configuration remains in use on every other target.
+
+### Small-Batch Dense Linear Kernel
+
+rocBLAS launch and narrow-GEMM overhead was significant for decode projections.
+A contiguous bf16 GEMV-style Triton kernel was added in:
+
+```text
+python/freetoken/kernel/triton/small_batch_linear.py
+```
+
+The selected configuration is:
+
+```python
+BLOCK_N = 8
+BLOCK_K = 512
+num_warps = 8
+num_stages = 2
+```
+
+Each program computes one input row and eight output channels, reducing K in
+fp32 before storing bf16. It supports an optional bf16 bias. The dispatcher in
+`python/freetoken/kernel/linear.py` uses it only when all of these conditions
+hold:
+
+- target is `gfx1151`
+- input and weight are contiguous bf16 tensors on the same GPU
+- no input, weight, or bias gradient is required
+- flattened row count is between 1 and 4
+- optional bias is contiguous, on the same GPU, and has the exact output shape
+
+All other cases call `torch.nn.functional.linear`. The dispatcher is used by
+ordinary linear layers, tensor-parallel row/output projections, and the LM head.
+
+Measured against `F.linear`:
+
+```text
+shape                 M=1 torch/custom   speedup   M=4 torch/custom   speedup
+2048 -> 1             0.129/0.009 ms     14.66x    0.130/0.009 ms     14.80x
+2048 -> 256           0.115/0.029 ms      3.96x    0.118/0.033 ms      3.59x
+2048 -> 1024          0.197/0.109 ms      1.80x    0.199/0.080 ms      2.48x
+512 -> 2048           0.056/0.025 ms      2.22x    0.056/0.026 ms      2.18x
+4096 -> 2048          0.475/0.294 ms      1.62x    0.461/0.222 ms      2.08x
+2048 -> 9216          1.236/0.485 ms      2.55x    1.215/0.389 ms      3.12x
+2048 -> 12352         1.379/0.543 ms      2.54x    1.364/0.458 ms      2.98x
+2048 -> 248320        9.390/5.190 ms      1.81x    9.396/5.475 ms      1.72x
+```
+
+The custom kernel matched the PyTorch reference within bf16 tolerance and was
+captured and replayed successfully in a ROCm graph.
+
+### Router Optimization
+
+The portable router fallback previously evaluated:
+
+```text
+softmax(all expert logits) -> top-k -> renormalize selected weights
+```
+
+For the model's `renormalize=True` path this is algebraically equivalent to:
+
+```text
+top-k(logits) -> softmax(selected logits)
+```
+
+The latter avoids the full 256-expert softmax and a separate normalization
+operation while preserving `torch.topk` tie selection. Measured router latency
+fell from about `0.035 ms` to `0.024 ms`, approximately `1.4x` faster.
+
+A fully fused Triton router reached about `0.009 ms`, but it was not selected for
+production because equal bf16 logits could produce a different expert-ID order
+than `torch.topk`. Deterministic routing semantics were favored over the small
+additional gain.
+
+### Gated DeltaNet Decode Kernel
+
+The recurrent GDN update was swept at the checkpoint's exact `K=V=128` shape.
+The previous and selected launch configurations were:
+
+```text
+previous: num_warps=1, num_stages=3
+gfx1151:  num_warps=8, num_stages=2
+```
+
+```text
+batch   previous   tuned
+1       0.0403 ms  0.0321 ms
+4       0.1432 ms  0.0934 ms
+```
+
+The selected configuration is approximately `1.25x` faster at batch 1 and
+`1.53x` faster at batch 4.
+
+### Decode Attention Kernel
+
+Qwen's grouped paged-attention stage 1 was swept at context lengths 128, 1024,
+and 8192 for graph batch sizes 1 and 4. The gfx1151 selection is:
+
+```python
+BLOCK_N = 16
+num_warps = 4
+num_stages = 2
+```
+
+The generic path retains `BLOCK_N=32`. The narrower tile gives the 20-CU GPU
+more split-K parallelism and reduces per-program state for 256-wide heads.
+Stage 2 was already near optimal and was left unchanged.
+
+Representative stage-1-plus-stage-2 timings:
+
+```text
+shape       previous   tuned
+B1 L128     0.0315 ms  0.0267 ms
+B1 L1024    0.1133 ms  0.0769 ms
+B1 L8192    0.7206 ms  0.4750 ms
+B4 L128     0.0651 ms  0.0465 ms
+B4 L1024    0.2646 ms  0.1894 ms
+B4 L8192    1.2513 ms  1.0885 ms
+```
+
+### Sweeps Not Applied
+
+Activation, MoE output reduction, and causal-convolution decode kernels were
+also swept. Their improvements were too small to justify more architecture
+branches:
+
+```text
+activation: mostly measurement noise or only a few percent
+MoE sum reduction: less than one microsecond in practical shapes
+causal convolution: about 6% on an approximately 0.008 ms kernel
+```
+
+No production changes were made for these kernels.
+
+### Optimized End-To-End Results
+
+The final real-weight server used the exact requested model and default command,
+with decode logging enabled only for measurement:
+
+```bash
+ft serve --model /mnt/nas_share/models/Qwen/Qwen3.6-35B-A3B \
+  --decode-log-interval 1
+```
+
+It loaded all 26 shards in `10:28`, allocated a 21.82 GiB KV cache, captured
+ROCm graphs for `[1, 2, 4]`, completed prefill warmup, and returned `OK` for the
+semantic validation prompt.
+
+Warm fixed-64-token, ignore-EOS measurements:
+
+```text
+case                 baseline wall   optimized wall   baseline TPS   optimized TPS   speedup
+single request       6.921846 s      3.178284 s       about 9.1      20.137          2.18x
+4 identical requests 7.441456 s      3.948979 s       34.402 agg.    64.827 agg.     1.88x
+```
+
+Steady scheduler logs during the four-request run generally reported
+`72-80 aggregate token/s`; the end-to-end number includes tokenization, prefill,
+HTTP, and completion-finalization overhead.
+
+The first runs of previously unseen prompt/batch shapes include Triton compile
+latency and are not representative steady-state benchmarks. Four different
+uncached prompt shapes initially took 28.21 seconds and then 13.87 seconds while
+additional prefill specializations were compiled; their steady decode portion
+still ran at approximately `67-74 aggregate token/s`. The comparable baseline
+and optimized figures above use warm, identical request payloads.
+
+Long-context real-weight validation used a 4,118-token prompt and generated 15
+tokens in `3.923785 s`. The response was semantically correct, and steady decode
+at this context length was approximately `19.7 token/s`. This exercised the
+narrower decode-attention tile with real KV-cache data.
+
+Before the final attention tile change, a dummy-weight full server measured:
+
+```text
+single fixed-64-token request: 2.767788 s
+four-request wall time: 3.533224 s
+four-request aggregate requested throughput: 72.455 token/s
+steady scheduler decode: about 24 token/s at B=1 and 80-88 aggregate at B=4
+```
+
+After the final attention change, dummy-weight startup again captured graph
+sizes `[1, 2, 4]`, completed prefill warmup, returned HTTP 200, and sustained
+about `24 token/s` at batch 1.
+
+### Optimization Validation
+
+Final test commands and results:
+
+```text
+python -m pytest -q tests/kernels
+198 passed, 18 skipped
+
+python -m pytest -q tests/engine
+101 passed
+
+python -m pytest -q tests/moe/test_fused_moe.py
+25 passed
+
+uv pip check
+All installed packages are compatible
+```
+
+An earlier broad `python -m pytest -q tests/engine tests/moe` run produced
+`165 passed, 12 skipped, 36 failed`. The failures are confined to unavailable
+native-extension/offload functionality on this host:
+
+```text
+_cpu_moe extension unavailable
+_pinned_tensor extension unavailable because HIP development headers are absent
+host registration and device-visible host-pointer tests unavailable as a result
+```
+
+The engine suite, resident fused-MoE suite, complete kernel suite, ROCm graph
+capture, dummy server, and exact real-weight server all pass. The unavailable
+tests do not cover the resident inference path selected on Strix Halo.
+
+### Optimization Files
+
+Added:
+
+- `python/freetoken/kernel/linear.py`
+- `python/freetoken/kernel/triton/small_batch_linear.py`
+- `tests/kernels/test_small_batch_linear.py`
+
+Modified:
+
+- `python/freetoken/kernel/backend.py`
+- `python/freetoken/kernel/fla/fused_sigmoid_gating_recurrent.py`
+- `python/freetoken/kernel/triton/attention.py`
+- `python/freetoken/layers/embedding.py`
+- `python/freetoken/layers/linear.py`
+- `python/freetoken/moe/fused.py`
+- `tests/engine/test_rocm_runtime.py`
+- `tests/moe/test_fused_moe.py`
 
 ## Known Limitations On This Host
 

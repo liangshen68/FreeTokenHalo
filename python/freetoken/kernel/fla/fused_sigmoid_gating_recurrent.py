@@ -293,8 +293,17 @@ def fused_sigmoid_gating_delta_rule_update(
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
-    num_stages = 3
-    num_warps = 1
+    from freetoken.kernel.backend import is_amd_strix_halo
+
+    device_index = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    if is_amd_strix_halo(device_index):
+        # gfx1151 wave32 sweep for Qwen3.6 (K=V=128): eight warps reduce the
+        # per-lane state tile and improve occupancy by 1.25x at B=1 and 1.53x at B=4.
+        num_stages = 2
+        num_warps = 8
+    else:
+        num_stages = 3
+        num_warps = 1
 
     if scale is None:
         scale = k.shape[-1] ** -0.5

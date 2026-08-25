@@ -27,6 +27,27 @@ def test_cuda_only_optional_kernels_are_unavailable_on_rocm(monkeypatch):
         backend.driver_cuda_version.cache_clear()
 
 
+def test_strix_halo_arch_detection(monkeypatch):
+    from freetoken.kernel import backend
+
+    backend.torch_accelerator_backend.cache_clear()
+    backend.rocm_arch.cache_clear()
+    monkeypatch.setattr(torch.version, "hip", "7.2", raising=False)
+    monkeypatch.setattr(torch.version, "cuda", None, raising=False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(gcnArchName="gfx1151:sramecc+:xnack-"),
+    )
+
+    try:
+        assert backend.rocm_arch(0) == "gfx1151"
+        assert backend.is_amd_strix_halo(0)
+    finally:
+        backend.torch_accelerator_backend.cache_clear()
+        backend.rocm_arch.cache_clear()
+
+
 def test_moe_auto_defaults_to_fused_on_rocm(monkeypatch):
     from freetoken.distributed import DistributedInfo
     from freetoken.engine.config import EngineConfig

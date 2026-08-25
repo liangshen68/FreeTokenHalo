@@ -398,6 +398,14 @@ def decode_paged_attention(
     block_h = triton.next_power_of_2(valid_block_h)
     block_d = triton.next_power_of_2(head_dim)
     block_dv = triton.next_power_of_2(head_dim)
+    from freetoken.kernel.backend import is_amd_strix_halo
+
+    device_index = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    # gfx1151 has 20 CUs and a small L2. A narrower KV tile exposes more split-k
+    # parallelism and reduces per-program state for Qwen3.6's 256-wide heads.
+    # Sweeps at context lengths 128, 1024 and 8192 found BLOCK_N=16 consistently
+    # faster for both graph batch sizes 1 and 4.
+    block_n = 16 if is_amd_strix_halo(device_index) else 32
 
     _decode_grouped_stage1_kernel[
         (batch, triton.cdiv(num_q_heads, valid_block_h), max_kv_splits)
@@ -428,7 +436,7 @@ def decode_paged_attention(
         NUM_Q_HEADS=num_q_heads,
         BLOCK_D=block_d,
         BLOCK_DV=block_dv,
-        BLOCK_N=32,
+        BLOCK_N=block_n,
         BLOCK_H=block_h,
         VALID_BLOCK_H=valid_block_h,
         MIN_BLOCK_KV=_MIN_BLOCK_KV,

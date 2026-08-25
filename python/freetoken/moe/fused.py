@@ -24,10 +24,15 @@ def _torch_fused_topk(
     Softmax over all experts, select the top-k, and (when ``renormalize``) rescale the
     selected weights to sum to 1 -- the standard fused-MoE routing convention.
     """
-    probs = torch.softmax(gating_output.float(), dim=-1)
-    topk_weights, topk_ids = torch.topk(probs, topk, dim=-1)
     if renormalize:
-        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+        # softmax(all logits) -> top-k -> renormalize is algebraically identical to
+        # top-k(logits) -> softmax(top-k). The latter avoids a full-expert softmax and
+        # one normalization kernel while retaining torch.topk's exact tie selection.
+        topk_logits, topk_ids = torch.topk(gating_output.float(), topk, dim=-1)
+        topk_weights = torch.softmax(topk_logits, dim=-1)
+    else:
+        probs = torch.softmax(gating_output.float(), dim=-1)
+        topk_weights, topk_ids = torch.topk(probs, topk, dim=-1)
     topk_ids = topk_ids.to(torch.int32)
     if num_token_non_padded is not None:
         indices = torch.arange(0, topk_ids.shape[0], device=topk_ids.device)
@@ -370,11 +375,25 @@ def fused_experts_decode_impl(
     top_k = topk_ids.shape[1]
     gate_up_dim = w1.shape[1]
     intermediate_size = gate_up_dim // 2
-    config = {
-        "BLOCK_SIZE_N": 32,
-        "BLOCK_SIZE_K": 64,
-        "num_warps": 8,
-    }
+    from freetoken.kernel.backend import is_amd_strix_halo
+
+    device_index = (
+        hidden_states.device.index
+        if hidden_states.device.index is not None
+        else torch.cuda.current_device()
+    )
+    if is_amd_strix_halo(device_index):
+        config = {
+            "BLOCK_SIZE_N": 8,
+            "BLOCK_SIZE_K": 512,
+            "num_warps": 8,
+        }
+    else:
+        config = {
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 8,
+        }
 
     intermediate_cache1 = torch.empty(
         (M, top_k, gate_up_dim),
@@ -441,7 +460,19 @@ class FusedMoe(BaseMoeBackend):
             topk=topk,
             renormalize=renormalize,
         )
-        return fused_experts_impl(
+        from freetoken.kernel.backend import is_amd_strix_halo
+
+        device_index = (
+            hidden_states.device.index
+            if hidden_states.device.index is not None
+            else torch.cuda.current_device()
+        )
+        expert_impl = (
+            fused_experts_decode_impl
+            if hidden_states.shape[0] <= 64 and is_amd_strix_halo(device_index)
+            else fused_experts_impl
+        )
+        return expert_impl(
             hidden_states,
             w1,
             w2,

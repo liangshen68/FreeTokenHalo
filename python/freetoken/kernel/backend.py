@@ -32,6 +32,25 @@ def is_rocm_torch() -> bool:
     return torch_accelerator_backend() == "rocm"
 
 
+@functools.cache
+def rocm_arch(device_index: int = 0) -> str | None:
+    """Return the base GCN architecture name (for example ``gfx1151``)."""
+    if not is_rocm_torch():
+        return None
+    try:
+        import torch
+
+        props = torch.cuda.get_device_properties(device_index)
+        arch = str(getattr(props, "gcnArchName", ""))
+    except (AttributeError, RuntimeError):
+        return None
+    return arch.split(":", 1)[0] or None
+
+
+def is_amd_strix_halo(device_index: int = 0) -> bool:
+    return rocm_arch(device_index) == "gfx1151"
+
+
 def _importable(name: str) -> bool:
     # find_spec normally returns None when a package is absent, but it can raise
     # (broken parent package, or a meta_path finder that blocks the name); treat

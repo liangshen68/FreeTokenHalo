@@ -58,6 +58,63 @@ def test_fused_topk_accepts_triton_kernel_tuple_output():
     torch.testing.assert_close(weights, ref_weights, rtol=2e-4, atol=2e-4)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU is required")
+def test_fused_topk_renormalized_fallback_preserves_torch_tie_selection(monkeypatch):
+    from freetoken.kernel import backend
+    from freetoken.moe.fused import fused_topk
+
+    monkeypatch.setattr(backend, "is_triton_kernels_installed", lambda: False)
+    logits = torch.tensor(
+        [[3.0, 2.0, 2.0, 2.0, 1.0]], device="cuda", dtype=torch.bfloat16
+    )
+    hidden_states = torch.zeros((1, 8), device="cuda", dtype=torch.bfloat16)
+
+    weights, ids = fused_topk(hidden_states, logits, topk=3, renormalize=True)
+    ref_logits, ref_ids = torch.topk(logits.float(), 3, dim=-1)
+
+    assert torch.equal(ids, ref_ids.to(torch.int32))
+    torch.testing.assert_close(weights, torch.softmax(ref_logits, dim=-1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU is required")
+def test_strix_halo_fused_moe_dispatches_small_batches_to_decode(monkeypatch):
+    from freetoken.kernel import backend
+    from freetoken.moe import fused
+
+    calls = []
+
+    def fake_topk(hidden_states, gating_output, topk, renormalize):
+        shape = (hidden_states.shape[0], topk)
+        return (
+            torch.ones(shape, device=hidden_states.device),
+            torch.zeros(shape, device=hidden_states.device, dtype=torch.int32),
+        )
+
+    def fake_decode(hidden_states, *args, **kwargs):
+        calls.append("decode")
+        return hidden_states
+
+    def fake_grouped(hidden_states, *args, **kwargs):
+        calls.append("grouped")
+        return hidden_states
+
+    monkeypatch.setattr(backend, "is_amd_strix_halo", lambda index=0: True)
+    monkeypatch.setattr(fused, "fused_topk", fake_topk)
+    monkeypatch.setattr(fused, "fused_experts_decode_impl", fake_decode)
+    monkeypatch.setattr(fused, "fused_experts_impl", fake_grouped)
+
+    moe = fused.FusedMoe()
+    w1 = torch.empty((2, 8, 4), device="cuda")
+    w2 = torch.empty((2, 4, 4), device="cuda")
+
+    for batch in (4, 65):
+        hidden = torch.empty((batch, 4), device="cuda")
+        logits = torch.empty((batch, 2), device="cuda")
+        moe.forward(hidden, w1, w2, logits, topk=1, renormalize=True)
+
+    assert calls == ["decode", "grouped"]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("batch_size", [1, 2, 4, 8, 16, 24])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -195,6 +252,43 @@ def test_fused_experts_grouped_impl_is_cuda_graph_capturable():
                 down,
                 topk_weights,
                 topk_ids,
+            )
+        )
+
+    for _ in range(3):
+        run()
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    graph.replay()
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or getattr(torch.version, "hip", None) is None,
+    reason="needs ROCm graph capture",
+)
+def test_fused_experts_decode_impl_is_rocm_graph_capturable():
+    from freetoken.moe.fused import fused_experts_decode_impl
+
+    device = torch.device("cuda")
+    hidden_states = torch.randn((4, 64), device=device, dtype=torch.bfloat16)
+    gate_up = torch.randn((16, 64, 64), device=device, dtype=torch.bfloat16)
+    down = torch.randn((16, 64, 32), device=device, dtype=torch.bfloat16)
+    topk_weights = torch.full((4, 4), 0.25, device=device, dtype=torch.float32)
+    topk_ids = torch.tensor(
+        [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11], [12, 13, 14, 15]],
+        device=device,
+        dtype=torch.int32,
+    )
+    output = torch.empty_like(hidden_states)
+
+    def run():
+        output.copy_(
+            fused_experts_decode_impl(
+                hidden_states, gate_up, down, topk_weights, topk_ids
             )
         )
 
