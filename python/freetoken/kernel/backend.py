@@ -11,6 +11,27 @@ import functools
 import importlib.util
 
 
+@functools.cache
+def torch_accelerator_backend() -> str:
+    try:
+        import torch
+    except Exception:
+        return "unknown"
+    if getattr(torch.version, "hip", None):
+        return "rocm"
+    if getattr(torch.version, "cuda", None):
+        return "cuda"
+    return "cpu"
+
+
+def is_cuda_torch() -> bool:
+    return torch_accelerator_backend() == "cuda"
+
+
+def is_rocm_torch() -> bool:
+    return torch_accelerator_backend() == "rocm"
+
+
 def _importable(name: str) -> bool:
     # find_spec normally returns None when a package is absent, but it can raise
     # (broken parent package, or a meta_path finder that blocks the name); treat
@@ -23,11 +44,15 @@ def _importable(name: str) -> bool:
 
 @functools.cache
 def is_flashinfer_installed() -> bool:
+    if not is_cuda_torch():
+        return False
     return _importable("flashinfer")
 
 
 @functools.cache
 def is_sgl_kernel_installed() -> bool:
+    if not is_cuda_torch():
+        return False
     return _importable("sgl_kernel")
 
 
@@ -50,6 +75,8 @@ def driver_cuda_version() -> int | None:
     toolkit version. Resolved through the ``_pinned_tensor`` extension's link-time
     cudart, so it works wherever the extension builds (including Windows) -- no dlopen
     by soname."""
+    if not is_cuda_torch():
+        return None
     try:
         from freetoken.kernel.pinned import _load_pinned_extension
 

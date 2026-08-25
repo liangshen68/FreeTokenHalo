@@ -6,6 +6,10 @@ import triton
 import triton.language as tl
 
 
+def _is_hip_torch() -> bool:
+    return getattr(torch.version, "hip", None) is not None
+
+
 @triton.jit
 def _gemma_dual_rmsnorm_residual_kernel(
     X1_ptr,
@@ -176,6 +180,12 @@ def gemma4_fused_routing(
     topk_ids = torch.empty((tokens, topk), dtype=torch.int32, device=logits.device)
     if tokens == 0:
         return topk_weights, topk_ids
+
+    if _is_hip_torch():
+        topk_logits, ids64 = torch.topk(logits.float(), topk, dim=-1)
+        weights = torch.softmax(topk_logits, dim=-1)
+        weights = weights * per_expert_scale[ids64].float()
+        return weights.contiguous(), ids64.to(torch.int32).contiguous()
 
     _gemma4_routing_kernel[(tokens,)](
         logits,

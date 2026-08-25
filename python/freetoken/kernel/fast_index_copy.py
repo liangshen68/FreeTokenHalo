@@ -22,6 +22,28 @@ def _skip_fast_index_copy_enabled() -> bool:
     return os.getenv(SKIP_FAST_INDEX_COPY_ENV, "").strip().lower() in _TRUE_VALUES
 
 
+def _is_rocm_torch() -> bool:
+    return getattr(torch.version, "hip", None) is not None
+
+
+def _copy_with_torch(
+    dst: torch.Tensor,
+    dst_indices: torch.Tensor,
+    src: torch.Tensor,
+    src_indices: torch.Tensor,
+    num_indices: torch.Tensor | None,
+) -> None:
+    n = src_indices.numel() if num_indices is None else int(num_indices.reshape(()).item())
+    if n <= 0:
+        return
+    dst_rows = dst_indices[:n].to(device=dst.device, dtype=torch.long)
+    src_rows = src_indices[:n].to(device=src.device, dtype=torch.long)
+    values = src.index_select(0, src_rows)
+    if values.device != dst.device or values.dtype != dst.dtype:
+        values = values.to(device=dst.device, dtype=dst.dtype, non_blocking=True)
+    dst.index_copy_(0, dst_rows, values)
+
+
 @lru_cache(maxsize=None)
 def _jit_update_flag_module() -> Module:
     return load_jit(
@@ -113,6 +135,10 @@ def fast_index_copy_jit(
 
     dst = dst.as_strided(size=(dst.size(0), num_dst_feature), stride=(num_dst_feature, 1))
     src = src.as_strided(size=(src.size(0), num_src_feature), stride=(num_src_feature, 1))
+
+    if _is_rocm_torch():
+        _copy_with_torch(dst, dst_indices, src, src_indices, num_indices)
+        return
 
     feature_size = dst.size(-1) * dst.element_size()
     num_block = num_block or DEFAULT_NUM_BLOCKS

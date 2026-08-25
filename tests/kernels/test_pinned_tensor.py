@@ -4,6 +4,14 @@ import pytest
 import torch
 
 
+def _pinned_extension_or_skip():
+    from freetoken.kernel import pinned
+
+    if pinned._extension_or_none() is None:
+        pytest.skip("pinned tensor runtime extension was not built")
+    return pinned
+
+
 def test_pinned_extension_uses_packaged_module_not_runtime_jit(monkeypatch):
     import torch.utils.cpp_extension as cpp_extension
 
@@ -90,7 +98,10 @@ def test_device_ptr_pinned_bank_resolves():
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
 
-    from freetoken.kernel.pinned import _host_ptr_identity, alloc_pinned_tensor, device_ptr
+    pinned = _pinned_extension_or_skip()
+    _host_ptr_identity = pinned._host_ptr_identity
+    alloc_pinned_tensor = pinned.alloc_pinned_tensor
+    device_ptr = pinned.device_ptr
 
     t = alloc_pinned_tensor(8, 16, dtype=torch.bfloat16)
     if _host_ptr_identity():
@@ -115,7 +126,9 @@ def test_host_device_ptr_is_identity_under_uva():
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
 
-    from freetoken.kernel.pinned import _host_ptr_identity, _load_pinned_extension
+    pinned = _pinned_extension_or_skip()
+    _host_ptr_identity = pinned._host_ptr_identity
+    _load_pinned_extension = pinned._load_pinned_extension
 
     torch.cuda.init()
     if not _host_ptr_identity():
@@ -132,7 +145,9 @@ def test_host_bank_pin_registers_and_translates():
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
 
-    from freetoken.kernel.pinned import _host_ptr_identity, _load_pinned_extension
+    pinned = _pinned_extension_or_skip()
+    _host_ptr_identity = pinned._host_ptr_identity
+    _load_pinned_extension = pinned._load_pinned_extension
     from freetoken.moe.host_banks import HostBank
 
     bank = HostBank((4, 32), torch.bfloat16)

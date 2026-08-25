@@ -38,7 +38,7 @@ _MMA_TOL = dict(rtol=5e-2, atol=0.5)
 
 
 def _native_cc() -> bool:
-    return torch.cuda.get_device_capability() >= (8, 9)
+    return getattr(torch.version, "hip", None) is None and torch.cuda.get_device_capability() >= (8, 9)
 
 
 # ======================================================================================

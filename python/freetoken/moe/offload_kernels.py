@@ -5,7 +5,6 @@ import os
 import torch
 import triton
 import triton.language as tl
-from flashlib.kernels.slot_cache import lru_ensure
 
 # Hybrid backend: which of a step's missing experts to fetch (when capped below the miss
 # count). "recency" (default) fetches the experts most-recently active before this step
@@ -25,6 +24,17 @@ def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
     tensor. ``out_indices`` aliases the input, preserving the in-place rewrite every
     downstream GEMM depends on.
     """
+    try:
+        from flashlib.kernels.slot_cache import lru_ensure
+    except Exception as exc:
+        if not expert_ids.is_cuda:
+            return _ensure_experts_lru_cpu(cache, layer_id, expert_ids)
+        raise RuntimeError(
+            "Offload MoE requires flashlib's CUDA slot-cache kernel. Install "
+            "`freetoken[slot-cache]` on a CUDA build, or use --moe-backend fused "
+            "on ROCm/CPU-only systems."
+        ) from exc
+
     lru_ensure(
         expert_ids,
         cache.slot_for_id.view(-1),
@@ -38,6 +48,55 @@ def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
         stats=cache.lru_stats[layer_id] if cache.collect_stats else None,
         id_base=layer_id * cache.num_experts,
     )
+
+
+def _ensure_experts_lru_cpu(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
+    seen: list[int] = []
+    for expert in expert_ids.view(-1).tolist():
+        expert = int(expert)
+        if expert >= 0 and expert not in seen:
+            seen.append(expert)
+
+    cache.active_mask.zero_()
+    step = int(cache.step.item()) + 1
+    cache.step.fill_(step)
+    for expert in seen:
+        cache.active_mask[expert] = 1
+
+    missing: list[int] = []
+    for expert in seen:
+        slot = int(cache.slot_for_id[layer_id, expert].item())
+        if slot == -1:
+            missing.append(expert)
+        else:
+            cache.usage[slot] = step
+
+    usage = cache.usage.tolist()
+    cache.num_indices.fill_(len(missing))
+    for idx, expert in enumerate(missing):
+        victim = min(range(cache.cache_size), key=lambda slot: (usage[slot], slot))
+        old_id = int(cache.id_of_slot[victim].item())
+        if old_id >= 0:
+            cache.slot_for_id.view(-1)[old_id] = -1
+        cache.id_of_slot[victim] = layer_id * cache.num_experts + expert
+        cache.slot_for_id[layer_id, expert] = victim
+        cache.usage[victim] = step
+        usage[victim] = step
+        cache.evict_slots[idx] = victim
+        cache.src_indices[idx] = expert
+
+    flat = expert_ids.view(-1)
+    for i in range(flat.numel()):
+        expert = int(flat[i].item())
+        flat[i] = int(cache.slot_for_id[layer_id, expert].item()) if expert >= 0 else -1
+
+    if cache.collect_stats:
+        from freetoken.moe.offload_cache import Stat
+
+        stats = cache.lru_stats[layer_id]
+        stats[Stat.ACTIVE] += len(seen)
+        stats[Stat.MISS] += len(missing)
+        stats[Stat.CALLS] += 1
 
 
 def ensure_experts_hybrid(

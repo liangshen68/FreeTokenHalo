@@ -14,7 +14,6 @@ from freetoken.layers import set_rope_device
 from freetoken.models import create_model, load_weight
 from freetoken.moe import create_moe_backend, is_offload_moe_backend
 from freetoken.moe.expert_banks import load_expert_banks
-from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache
 from freetoken.utils import align_ceil, init_logger, is_sm90_family, is_sm100_family, mem_GB, torch_dtype
 
 from .config import EngineConfig
@@ -60,6 +59,12 @@ def _sgl_flash_attn_available() -> bool:
         )
         return False
     return True
+
+
+def _is_rocm_torch() -> bool:
+    from freetoken.kernel.backend import is_rocm_torch
+
+    return is_rocm_torch()
 
 
 def _startup_kv_budget(memory_ratio: float, init_free_memory: int, new_free_memory: int) -> int:
@@ -493,7 +498,9 @@ class Engine:
             quant_format=banks.quant_format,
         )
 
-    def _init_offload_moe_cache(self, config: EngineConfig) -> OffloadMoeCache:
+    def _init_offload_moe_cache(self, config: EngineConfig):
+        from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache
+
         # A model may fully own cache construction via make_offload_moe_cache.
         # Otherwise load_expert_banks gives the model module a setup hook first, then
         # falls back to per-quant providers, and the engine wires the banks into cache.
@@ -1339,13 +1346,12 @@ def _adjust_config(config: EngineConfig):
         )
 
     if is_moe and config.moe_backend == "auto":
-        # A MoE model always defaults to the offload family: experts stream from pinned host
-        # banks into an auto-sized GPU slot cache, which is the only default that serves a model
-        # bigger than the GPU. The resident 'fused' path (bf16 / block-fp8 experts, the two
-        # formats MoELayer can allocate) is still reachable, but only when asked for explicitly
-        # -- auto never picks it, because nothing here knows whether the experts would fit in
-        # HBM and a wrong guess is a weight-load OOM rather than a slower-but-working run.
-        default_backend = "offload"
+        # CUDA defaults to the offload family: experts stream from pinned host banks into
+        # an auto-sized GPU slot cache, which is the only default that serves a model
+        # bigger than the GPU. ROCm defaults to the resident fused path because the offload
+        # cache depends on CUDA-only flashlib/host-pointer kernels; on StrixHalo this is
+        # the portable path over ROCm's unified "cuda" PyTorch device namespace.
+        default_backend = "fused" if _is_rocm_torch() else "offload"
         # Hardware-adaptive config: a cached `ft bench bw` profile can upgrade
         # the offload default to hybrid when this machine's CPU MoE bandwidth clears its PCIe
         # gather bandwidth by the bench threshold (default 2x). hybrid is VRAM-equivalent to
@@ -1359,7 +1365,10 @@ def _adjust_config(config: EngineConfig):
         from freetoken.moe.bench_profile import load_backend_recommendation
 
         gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
-        if load_backend_recommendation(bench_fmt, gpu_name=gpu_name) == "hybrid":
+        if (
+            default_backend != "fused"
+            and load_backend_recommendation(bench_fmt, gpu_name=gpu_name) == "hybrid"
+        ):
             from freetoken.moe.cpu_executor import compiled_extension_supports
 
             _act = getattr(model_config, "hidden_act", "silu")

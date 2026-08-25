@@ -20,18 +20,37 @@ def _load_pinned_extension():
     except ImportError as exc:
         raise ImportError(
             "freetoken.kernel._pinned_tensor is not installed. Reinstall FreeToken "
-            "so the pinned tensor CUDA extension is built at install time."
+            "so the pinned tensor GPU-runtime extension is built at install time."
         ) from exc
+
+
+def _extension_or_none():
+    try:
+        return _load_pinned_extension()
+    except ImportError:
+        return None
 
 
 def create_pinned_tensor_like(input: torch.Tensor) -> torch.Tensor:
     """Create a CPU pinned tensor with the same size, stride, and dtype as input."""
 
-    return _load_pinned_extension().create_pinned_tensor_like(input)
+    ext = _extension_or_none()
+    if ext is not None:
+        return ext.create_pinned_tensor_like(input)
+    if input.device.type != "cpu":
+        raise ValueError("Input tensor must be on CPU")
+    return torch.empty_strided(
+        tuple(input.shape),
+        tuple(input.stride()),
+        dtype=input.dtype,
+        layout=input.layout,
+        device="cpu",
+        pin_memory=torch.cuda.is_available(),
+    )
 
 
 def copy_to_pinned_tensor(input: torch.Tensor) -> torch.Tensor:
-    """Copy a CPU tensor into exact-size cudaMallocHost pinned storage."""
+    """Copy a CPU tensor into exact-size GPU-runtime pinned storage."""
 
     output = create_pinned_tensor_like(input)
     with torch.no_grad():
@@ -40,20 +59,36 @@ def copy_to_pinned_tensor(input: torch.Tensor) -> torch.Tensor:
 
 
 def alloc_pinned_tensor(*shape: int, dtype: torch.dtype) -> torch.Tensor:
-    """Allocate an exact-size, uninitialized pinned host tensor via cudaHostAlloc."""
+    """Allocate an exact-size, uninitialized pinned host tensor via the GPU runtime."""
 
-    return _load_pinned_extension().alloc_pinned_tensor(list(shape), dtype)
+    ext = _extension_or_none()
+    if ext is not None:
+        return ext.alloc_pinned_tensor(list(shape), dtype)
+    return torch.empty(
+        tuple(shape),
+        dtype=dtype,
+        device="cpu",
+        pin_memory=torch.cuda.is_available(),
+    )
 
 
 def host_register(addr: int, nbytes: int) -> None:
-    """cudaHostRegister ``nbytes`` at ``addr`` as portable+mapped (pin-after-fill)."""
-    _load_pinned_extension().host_register(addr, nbytes)
+    """Register ``nbytes`` at ``addr`` as portable+mapped (pin-after-fill)."""
+    ext = _extension_or_none()
+    if ext is None:
+        raise RuntimeError(
+            "Host-memory registration requires freetoken.kernel._pinned_tensor. "
+            "Install CUDA/ROCm development headers and reinstall FreeToken, or use a "
+            "non-offload MoE backend."
+        )
+    ext.host_register(addr, nbytes)
 
 
 @lru_cache(maxsize=1)
 def _host_ptr_identity() -> bool:
     # cached per process: FreeToken pins one CUDA device per process (set at engine launch)
-    return bool(_load_pinned_extension().host_ptr_identity())
+    ext = _extension_or_none()
+    return bool(ext is not None and ext.host_ptr_identity())
 
 
 def device_ptr(t: torch.Tensor) -> int:
@@ -65,4 +100,10 @@ def device_ptr(t: torch.Tensor) -> int:
     ``data_ptr()``. Host tensors must be pinned+mapped."""
     if t.is_cuda or _host_ptr_identity():
         return t.data_ptr()
+    if _extension_or_none() is None:
+        raise RuntimeError(
+            "Resolving a device-visible host pointer requires "
+            "freetoken.kernel._pinned_tensor. Install CUDA/ROCm development headers "
+            "and reinstall FreeToken, or use a non-offload MoE backend."
+        )
     return _load_pinned_extension().host_device_ptr(t.data_ptr())

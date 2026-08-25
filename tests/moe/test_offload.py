@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import importlib.util
 
 import pytest
 import torch
@@ -9,6 +10,22 @@ from freetoken.distributed import set_tp_info, try_get_tp_info
 def _init_tp():
     if try_get_tp_info() is None:
         set_tp_info(rank=0, size=1)
+
+
+def _flashlib_slot_cache_or_skip():
+    try:
+        available = importlib.util.find_spec("flashlib.kernels.slot_cache") is not None
+    except ModuleNotFoundError:
+        available = False
+    if not available:
+        pytest.skip("flashlib slot-cache kernel is not installed")
+
+
+def _pinned_extension_or_skip():
+    from freetoken.kernel import pinned
+
+    if pinned._extension_or_none() is None:
+        pytest.skip("pinned tensor runtime extension was not built")
 
 
 def _make_layer_and_cache():
@@ -382,6 +399,7 @@ def test_lru_gpu_cache_assigns_unique_slots_for_large_miss_batch():
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required for the GPU offload cache kernel")
+    _flashlib_slot_cache_or_skip()
 
     cache = OffloadMoeCache(
         num_layers=40,
@@ -415,7 +433,8 @@ def test_adjust_config_converts_moe_cache_rate_to_cache_size():
         model_path="/tmp/freetoken-test-model",
         tp_info=DistributedInfo(rank=0, size=1),
         dtype=torch.float16,
-        attention_backend="fi",
+        attention_backend="triton",
+        moe_backend="offload",
         moe_cache_rate=0.3,
     )
     object.__setattr__(
@@ -529,6 +548,8 @@ def test_nvfp4_materialize_keeps_bookkeeping_consistent_across_requests():
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required for the GPU offload cache kernel")
+    _flashlib_slot_cache_or_skip()
+    _pinned_extension_or_skip()
 
     L, E, S = 2, 8, 8
     OUT, IN = 64, 512  # keep rows >= 128B so the fast_index_copy JIT has a kernel

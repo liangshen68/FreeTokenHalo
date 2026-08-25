@@ -91,6 +91,15 @@ def test_auto_backend_selection_by_arch(monkeypatch, major, flashinfer, sgl, exp
     assert config.attention_backend == expected
 
 
+def test_auto_backend_selection_uses_triton_on_rocm(monkeypatch):
+    from freetoken.engine.engine import _adjust_config
+
+    _patch_env(monkeypatch, major=11, flashinfer=False, sgl=False)
+    config = _engine_config(attention_backend="auto")
+    _adjust_config(config)
+    assert config.attention_backend == "triton"
+
+
 def test_explicit_trtllm_rejected_outside_sm100_family(monkeypatch):
     from freetoken.engine.engine import _adjust_config
 

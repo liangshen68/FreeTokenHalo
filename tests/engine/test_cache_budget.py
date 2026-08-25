@@ -215,7 +215,7 @@ def test_adjust_config_resolves_num_tokens_generic():
         cuda_graph_bs = [1, 2]
         max_seq_len = 1024
         page_size = 1
-        attention_backend = "fi"
+        attention_backend = "triton"
         nvfp4_backend = "auto"
         num_page_override = None
         num_token_override = 5000
@@ -347,7 +347,7 @@ def _offload_engine_config(**overrides):
         model_path="/tmp/freetoken-test-model",
         tp_info=DistributedInfo(rank=0, size=1),
         dtype=torch.bfloat16,
-        attention_backend="fi",
+        attention_backend="triton",
         **overrides,
     )
     object.__setattr__(
@@ -382,7 +382,7 @@ def test_guard_raises_actionable_error_when_too_small():
     assert "128" in msg and "moe-cache" in msg
 
 
-def test_adjust_config_defaults_moe_cache_auto_for_auto_resolved_offload_backend():
+def test_adjust_config_defaults_moe_cache_auto_for_auto_resolved_offload_backend(monkeypatch):
     """Bare `ft serve <FTW MoE checkpoint>`: no --moe-backend, no --moe-cache-* flags at all.
 
     args.py's parse-time default only fires when the backend is *already*
@@ -396,6 +396,7 @@ def test_adjust_config_defaults_moe_cache_auto_for_auto_resolved_offload_backend
     from freetoken.engine.engine import _adjust_config
     from freetoken.moe import is_offload_moe_backend
 
+    monkeypatch.setattr("freetoken.engine.engine._is_rocm_torch", lambda: False)
     config = _offload_engine_config()
     _adjust_config(config)
 

@@ -1,12 +1,13 @@
 #include <cstdint>
-#include <cuda_runtime_api.h>
 #include <torch/extension.h>
+
+#include "freetoken/gpu_runtime_compat.h"
 
 namespace {
 
 void free_pinned(void *ptr) {
   if (ptr != nullptr) {
-    cudaFreeHost(ptr);
+    ftGpuFreeHost(ptr);
   }
 }
 
@@ -34,9 +35,9 @@ torch::Tensor create_pinned_tensor_like(torch::Tensor input) {
   const size_t alloc_nbytes = static_cast<size_t>(nbytes == 0 ? 1 : nbytes);
 
   void *data_ptr = nullptr;
-  const cudaError_t alloc_err = cudaMallocHost(&data_ptr, alloc_nbytes);
-  TORCH_CHECK(alloc_err == cudaSuccess,
-              "cudaMallocHost failed: ", cudaGetErrorString(alloc_err));
+  const ftGpuError_t alloc_err = ftGpuMallocHost(&data_ptr, alloc_nbytes);
+  TORCH_CHECK(alloc_err == FT_GPU_SUCCESS,
+              "GPU pinned allocation failed: ", ftGpuGetErrorString(alloc_err));
 
   auto options = input.options().device(torch::kCPU).pinned_memory(true);
 
@@ -58,10 +59,10 @@ torch::Tensor alloc_pinned_tensor(std::vector<int64_t> sizes,
   // Portable + mapped: the offload gather kernel reads these banks straight
   // from host memory (zero-copy), which requires device-mapped pinned pages.
   void *data_ptr = nullptr;
-  const cudaError_t alloc_err = cudaHostAlloc(
-      &data_ptr, alloc_nbytes, cudaHostAllocPortable | cudaHostAllocMapped);
-  TORCH_CHECK(alloc_err == cudaSuccess,
-              "cudaHostAlloc failed: ", cudaGetErrorString(alloc_err));
+  const ftGpuError_t alloc_err = ftGpuHostAlloc(
+      &data_ptr, alloc_nbytes, ftGpuHostAllocPortable | ftGpuHostAllocMapped);
+  TORCH_CHECK(alloc_err == FT_GPU_SUCCESS,
+              "GPU mapped host allocation failed: ", ftGpuGetErrorString(alloc_err));
 
   auto options = torch::TensorOptions()
                      .dtype(dtype)
@@ -76,38 +77,34 @@ torch::Tensor alloc_pinned_tensor(std::vector<int64_t> sizes,
 // device address). Zero-copy consumers resolve bank base addresses through these.
 bool host_ptr_identity() {
   int device = 0;
-  const cudaError_t err = cudaGetDevice(&device);
-  TORCH_CHECK(err == cudaSuccess, "cudaGetDevice failed: ", cudaGetErrorString(err));
-  int uva = 0, reg = 0;
-  cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, device);
-  cudaDeviceGetAttribute(&reg, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
-  return uva == 1 && reg == 1;
+  const ftGpuError_t err = ftGpuGetDevice(&device);
+  TORCH_CHECK(err == FT_GPU_SUCCESS, "GPU get-device failed: ", ftGpuGetErrorString(err));
+  (void)device;
+  return ftGpuHostPointerIdentity();
 }
 
 int64_t host_device_ptr(int64_t host_ptr) {
   void *dev_ptr = nullptr;
-  const cudaError_t err =
-      cudaHostGetDevicePointer(&dev_ptr, reinterpret_cast<void *>(host_ptr), 0);
-  TORCH_CHECK(err == cudaSuccess,
-              "cudaHostGetDevicePointer failed (host memory must be pinned+mapped): ",
-              cudaGetErrorString(err));
+  const ftGpuError_t err =
+      ftGpuHostGetDevicePointer(&dev_ptr, reinterpret_cast<void *>(host_ptr), 0);
+  TORCH_CHECK(err == FT_GPU_SUCCESS,
+              "host-device pointer lookup failed (host memory must be pinned+mapped): ",
+              ftGpuGetErrorString(err));
   return reinterpret_cast<int64_t>(dev_ptr);
 }
 
 void host_register(int64_t addr, int64_t nbytes) {
-  const cudaError_t err =
-      cudaHostRegister(reinterpret_cast<void *>(addr), static_cast<size_t>(nbytes),
-                       cudaHostRegisterPortable | cudaHostRegisterMapped);
-  TORCH_CHECK(err == cudaSuccess,
-              "cudaHostRegister failed: ", cudaGetErrorString(err));
+  const ftGpuError_t err =
+      ftGpuHostRegister(reinterpret_cast<void *>(addr), static_cast<size_t>(nbytes),
+                        ftGpuHostRegisterPortable | ftGpuHostRegisterMapped);
+  TORCH_CHECK(err == FT_GPU_SUCCESS,
+              "host registration failed: ", ftGpuGetErrorString(err));
 }
 
 int64_t driver_cuda_version() {
-  int version = 0;  // stays 0 when no driver is installed
-  const cudaError_t err = cudaDriverGetVersion(&version);
-  TORCH_CHECK(err == cudaSuccess,
-              "cudaDriverGetVersion failed: ", cudaGetErrorString(err));
-  return version;
+  const int version = ftGpuDriverVersion();
+  TORCH_CHECK(version >= 0, "cudaDriverGetVersion failed");
+  return version;  // 0 on non-CUDA runtimes.
 }
 
 } // namespace
@@ -122,7 +119,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("host_device_ptr", &host_device_ptr,
         "Device-visible alias of a pinned+mapped host address");
   m.def("host_register", &host_register,
-        "cudaHostRegister an existing host range as portable+mapped");
+        "Register an existing host range as portable+mapped");
   m.def("driver_cuda_version", &driver_cuda_version,
         "Max CUDA version the installed NVIDIA driver supports (0 if none)");
 }

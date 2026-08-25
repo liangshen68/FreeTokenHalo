@@ -6,7 +6,18 @@ from dataclasses import dataclass
 from typing import Iterator
 
 import torch
-from flashlib.kernels.slot_cache import N_STATS, Stat
+
+try:
+    from flashlib.kernels.slot_cache import N_STATS, Stat
+except Exception:
+    from enum import IntEnum
+
+    class Stat(IntEnum):
+        ACTIVE = 0
+        MISS = 1
+        CALLS = 2
+
+    N_STATS = 3
 
 # Fuse the per-bank expert copies into a single multi-bank launch (one per copy_missing
 # instead of one per bank). Set FREETOKEN_FUSED_COPY=0 to force the legacy per-bank path

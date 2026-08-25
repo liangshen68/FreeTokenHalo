@@ -38,6 +38,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language import target_info
 
 BLOCK_H = 16
 # The gather has exactly ONE tl.load site (the pool base is selected per column), so it stages
@@ -99,9 +100,24 @@ def _sparse_attn_paged_kernel(
         # multiple KV tiles in shared memory. Result is bit-identical to the two-pool form -- each
         # column still reads from the same pool/slot.
         is_win = offs_t < N_WINDOW
-        base = tl.where(is_win, win_ptr, cmp_ptr)  # [BLOCK_T] per-column pool base pointer
-        kv_ptrs = base[:, None] + idxs[:, None] * stride_wn + offs_d[None, :] * stride_wd
-        kv = tl.load(kv_ptrs, mask=valid[:, None], other=0.0).to(tl.float32)  # [BLOCK_T, D]
+        if target_info.is_hip():
+            # Triton AMD's pointer canonicalization can assert on a vector
+            # tl.where selecting between two base pointers. Keep the CUDA
+            # single-load path below, but spell HIP as two disjoint masked
+            # loads that combine to the same [BLOCK_T, D] tile.
+            win_ptrs = win_ptr + idxs[:, None] * stride_wn + offs_d[None, :] * stride_wd
+            cmp_ptrs = cmp_ptr + idxs[:, None] * stride_cn + offs_d[None, :] * stride_cd
+            kv_win = tl.load(
+                win_ptrs, mask=(valid & is_win)[:, None], other=0.0
+            ).to(tl.float32)
+            kv_cmp = tl.load(
+                cmp_ptrs, mask=(valid & ~is_win)[:, None], other=0.0
+            ).to(tl.float32)
+            kv = kv_win + kv_cmp
+        else:
+            base = tl.where(is_win, win_ptr, cmp_ptr)  # [BLOCK_T] per-column pool base pointer
+            kv_ptrs = base[:, None] + idxs[:, None] * stride_wn + offs_d[None, :] * stride_wd
+            kv = tl.load(kv_ptrs, mask=valid[:, None], other=0.0).to(tl.float32)  # [BLOCK_T, D]
 
         scores = tl.dot(q, tl.trans(kv)) * scale  # [BLOCK_H, BLOCK_T]
         scores = tl.where(valid[None, :], scores, -float("inf"))
@@ -182,9 +198,20 @@ def _sparse_attn_paged_splitk_kernel(
             idxs = tl.load(idx_base + offs_t * stride_it, mask=t_mask, other=-1)
             valid = idxs >= 0
             is_win = offs_t < N_WINDOW
-            base = tl.where(is_win, win_ptr, cmp_ptr)
-            kv_ptrs = base[:, None] + idxs[:, None] * stride_wn + offs_d[None, :] * stride_wd
-            kv = tl.load(kv_ptrs, mask=valid[:, None], other=0.0).to(tl.float32)
+            if target_info.is_hip():
+                win_ptrs = win_ptr + idxs[:, None] * stride_wn + offs_d[None, :] * stride_wd
+                cmp_ptrs = cmp_ptr + idxs[:, None] * stride_cn + offs_d[None, :] * stride_cd
+                kv_win = tl.load(
+                    win_ptrs, mask=(valid & is_win)[:, None], other=0.0
+                ).to(tl.float32)
+                kv_cmp = tl.load(
+                    cmp_ptrs, mask=(valid & ~is_win)[:, None], other=0.0
+                ).to(tl.float32)
+                kv = kv_win + kv_cmp
+            else:
+                base = tl.where(is_win, win_ptr, cmp_ptr)
+                kv_ptrs = base[:, None] + idxs[:, None] * stride_wn + offs_d[None, :] * stride_wd
+                kv = tl.load(kv_ptrs, mask=valid[:, None], other=0.0).to(tl.float32)
 
             scores = tl.dot(q, tl.trans(kv)) * scale
             scores = tl.where(valid[None, :], scores, -float("inf"))

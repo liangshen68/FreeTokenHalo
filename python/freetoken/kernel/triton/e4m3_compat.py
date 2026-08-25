@@ -1,7 +1,9 @@
-"""e4m3 (fp8e4nv) emulation for pre-sm_89 CUDA GPUs.
+"""e4m3 (fp8e4nv) emulation for pre-sm_89 CUDA GPUs and HIP targets.
 
 Triton rejects the fp8e4nv type anywhere in a kernel compiled for sm < 89 -- the
 check sits in ``dtype.to_ir``, so even an fp8 *pointer argument* is illegal.
+ROCm/HIP has the same practical constraint for these kernels today even though
+PyTorch reports gfx targets through ``torch.cuda.get_device_capability``.
 Affected kernels branch on :func:`e4m3_native_cx` (a compile-time constexpr): the
 native branch stays byte-identical on sm_89+, the emulated branch is dead-code
 eliminated there. When the emulated branch is active, wrappers must pass e4m3
@@ -46,9 +48,24 @@ if FORCE_EMU and "TRITON_CACHE_DIR" not in os.environ:
 _native: bool | None = None
 
 
+def _target_e4m3_native() -> bool | None:
+    try:
+        target = target_info.current_target()
+    except Exception:
+        return None
+    if target is None:
+        return None
+    if target.backend == "hip":
+        return False
+    if target.backend == "cuda" and isinstance(target.arch, int):
+        return target.arch >= 89
+    return None
+
+
 def e4m3_native() -> bool:
-    """Host-side twin of :func:`e4m3_native_cx`: True when kernels take fp8e4nv
-    tensors directly. False: pass ``.view(torch.uint8)`` and bf16 act buffers."""
+    """Host-side twin of :func:`e4m3_native_cx`: True when CUDA kernels take
+    fp8e4nv tensors directly. False: pass ``.view(torch.uint8)`` and bf16 act
+    buffers."""
     global _native
     if _env_force() != FORCE_EMU:
         raise RuntimeError(
@@ -59,9 +76,19 @@ def e4m3_native() -> bool:
     if _native is None:
         if FORCE_EMU:
             _native = False
+        elif getattr(torch.version, "hip", None):
+            # Normal ROCm runs need uint8 views, but cross-arch tests patch
+            # Triton's active target to CUDA and the host-side tensor contract
+            # must follow the same target as e4m3_native_cx().
+            _native = _target_e4m3_native() or False
+        elif not torch.cuda.is_available():
+            _native = False
         else:
+            target_native = _target_e4m3_native()
             native = {torch.cuda.get_device_capability(i) >= (8, 9)
                       for i in range(torch.cuda.device_count())}
+            if target_native is not None and not native:
+                native = {target_native}
             if len(native) > 1:
                 raise NotImplementedError(
                     "GPUs on both sides of the sm_89 fp8 boundary in one process: "

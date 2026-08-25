@@ -3,10 +3,12 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING, Tuple
 
+import torch
+
+from .backend import is_rocm_torch
 from .utils import KernelConfig, load_jit, make_cpp_args
 
 if TYPE_CHECKING:
-    import torch
     from tvm_ffi import Module
 
 DEFAULT_INDEX_KERNEL_CONFIG = KernelConfig(num_threads=128, max_occupancy=1, use_pdl=False)
@@ -47,6 +49,19 @@ def indexing(
 ) -> torch.Tensor:
     if output is None:
         output = weights.new_empty(indices.shape[0], weights.shape[1])
+
+    if is_rocm_torch():
+        if vocab_range is None:
+            torch.index_select(weights, 0, indices, out=output)
+            return output
+
+        start, length = vocab_range
+        local_indices = indices - start
+        valid = (local_indices >= 0) & (local_indices < length)
+        safe_indices = local_indices.clamp(0, max(length - 1, 0))
+        torch.index_select(weights, 0, safe_indices, out=output)
+        output.mul_(valid[:, None])
+        return output
 
     element_size = weights.shape[1] * weights.element_size()
     module = _jit_index_module(element_size, num_splits=num_splits_for(element_size))

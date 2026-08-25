@@ -2,8 +2,8 @@
 //
 // Decode ships activations to the CPU, computes the routed experts here (reading
 // the pinned host expert banks at full RAM bandwidth), and ships the results
-// back. To keep the whole decode path inside a single CUDA graph we expose
-// submit/sync as host nodes via cudaLaunchHostFunc -- the callbacks only touch a
+// back. To keep the whole decode path inside a single GPU graph we expose
+// submit/sync as host nodes via cudaLaunchHostFunc/hipLaunchHostFunc -- the callbacks only touch a
 // CPU worker pool + pinned host buffers and never call any CUDA API.
 //
 // One task is in flight at a time (per MoE layer): submit() wakes the pool,
@@ -29,8 +29,9 @@
 #include <thread>
 #include <vector>
 
-#include <cuda_runtime_api.h>
 #include <torch/extension.h>
+
+#include "freetoken/gpu_runtime_compat.h"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -567,6 +568,12 @@ float dot_nvfp4_i8_avx512vnni(const uint8_t* packed, const uint8_t* scale, float
 // frequency (GEMV workers -1.5x: the reported edge regression). Availability is
 // probed functionally at startup (memops_probe); anything unsupported (Windows WDDM,
 // vGPU, old drivers) falls back to the cudaLaunchHostFunc path.
+#if defined(FREETOKEN_USE_HIP)
+static bool cumemop_resolve() { return false; }
+static bool cumemops_probe(uintptr_t, uintptr_t) { return false; }
+static void cumemop_submit(uintptr_t, uintptr_t, uintptr_t, int64_t) {}
+static void cumemop_sync(uintptr_t, uintptr_t, int64_t) {}
+#else
 #if defined(_WIN32)
 #include <windows.h>
 static void* cumemop_dlopen() { return (void*)::LoadLibraryA("nvcuda.dll"); }
@@ -581,7 +588,7 @@ static void* cumemop_dlopen() {
   return h;
 }
 static void* cumemop_dlsym(void* h, const char* n) { return dlsym(h, n); }
-#endif
+#endif  // _WIN32
 
 using cuMemOp64_fn = int (*)(void* stream, unsigned long long addr, unsigned long long value,
                              unsigned int flags);
@@ -614,7 +621,7 @@ static bool cumemops_probe(uintptr_t stream, uintptr_t scratch_addr) {
   auto* s = reinterpret_cast<void*>(stream);
   if (g_cu_write64(s, (unsigned long long)scratch_addr, 7ULL, kCuWriteDefault) != 0) return false;
   if (g_cu_wait64(s, (unsigned long long)scratch_addr, 7ULL, kCuWaitValueGeq) != 0) return false;
-  return cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess;
+  return ftGpuStreamSynchronize(reinterpret_cast<ftGpuStream_t>(stream)) == FT_GPU_SUCCESS;
 }
 
 // GPU side of the flag handshake (see the block comment above): enqueued on the
@@ -654,6 +661,7 @@ static void cumemop_sync(uintptr_t stream, uintptr_t done_addr, int64_t slot) {
                             kCuWaitValueGeq),
                 "cuStreamWaitValue64(done)");
 }
+#endif  // FREETOKEN_USE_HIP
 
 struct DotChoice {
   dot_fn fn;
@@ -1958,13 +1966,13 @@ struct CpuMoeExecutor {
   }
 
   void submit_with_cuda_stream(uintptr_t stream, uintptr_t task) {
-    cudaLaunchHostFunc(reinterpret_cast<cudaStream_t>(stream), &CpuMoeExecutor::submit_cb,
-                       reinterpret_cast<void*>(task));
+    ftGpuLaunchHostFunc(reinterpret_cast<ftGpuStream_t>(stream), &CpuMoeExecutor::submit_cb,
+                        reinterpret_cast<void*>(task));
   }
 
   void sync_with_cuda_stream(uintptr_t stream, uintptr_t task) {
-    cudaLaunchHostFunc(reinterpret_cast<cudaStream_t>(stream), &CpuMoeExecutor::sync_cb,
-                       reinterpret_cast<void*>(task));
+    ftGpuLaunchHostFunc(reinterpret_cast<ftGpuStream_t>(stream), &CpuMoeExecutor::sync_cb,
+                        reinterpret_cast<void*>(task));
   }
 
   // Register a (layer, batch-size) slot's task so the coordinator can dispatch it on a
@@ -2089,11 +2097,11 @@ struct CpuMoeExecutor {
     sync();
   }
 
-  static void CUDART_CB submit_cb(void* ud) {
+  static void FT_GPU_CB submit_cb(void* ud) {
     MoeTask* t = reinterpret_cast<MoeTask*>(ud);
     t->exec->submit(t);
   }
-  static void CUDART_CB sync_cb(void* ud) {
+  static void FT_GPU_CB sync_cb(void* ud) {
     MoeTask* t = reinterpret_cast<MoeTask*>(ud);
     t->exec->sync();
   }
