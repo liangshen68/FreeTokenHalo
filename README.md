@@ -10,6 +10,11 @@
 | <a href="https://www.flashml.ai/"><b>Download</b></a> | <a href="https://arxiv.org/abs/2608.16157"><b>Paper</b></a> | <a href="https://join.slack.com/t/flashml/shared_invite/zt-3zpdh5j10-9dwTXrgLiqpVxizhA9KVbA"><b>Developer Slack</b></a> | <a href="https://discord.gg/xzwSnMdsX"><b>Community Discord</b></a> | <a href="https://github.com/FlashML-org/FreeToken/blob/main/assets/freetoken-wechatgroup.png"><b>Community WeChat</b></a> |
 </p>
 
+> **Fork notice:** FreeTokenHalo is forked from
+> [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) and adds AMD
+> Strix Halo (`gfx1151`) ROCm support and platform-specific kernel tuning. See
+> [freetoken_rocm.md](freetoken_rocm.md) for implementation and benchmark details.
+
 
 Unlock datacenter-class intelligence on the hardware you already own — Run 290B+ frontier MoE models locally on your gaming PC at blistering interactive speeds.
 
