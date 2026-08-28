@@ -11,6 +11,53 @@ def _is_hip_torch() -> bool:
 
 
 @triton.jit
+def _gemma4_rmsnorm_scale_kernel(
+    x_ptr,
+    scale_ptr,
+    out_ptr,
+    stride_x,
+    stride_out,
+    N: tl.constexpr,
+    eps: tl.constexpr,
+    scalar_root: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < N
+    x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.load(scale_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    rrms = tl.rsqrt(tl.sum(x * x, axis=0) / N + eps)
+    out = x * rrms * scale * scalar_root
+    tl.store(out_ptr + row * stride_out + cols, out, mask=mask)
+
+
+def gemma4_rmsnorm_scale(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    scalar_root: float,
+    eps: float,
+) -> torch.Tensor:
+    """Fuse Gemma's unscaled router RMSNorm with its learned input scaling."""
+    assert x.is_cuda and x.dim() == 2 and x.stride(-1) == 1
+    assert scale.is_cuda and scale.is_contiguous() and scale.shape == (x.shape[-1],)
+    out = torch.empty_like(x)
+    _gemma4_rmsnorm_scale_kernel[(x.shape[0],)](
+        x,
+        scale,
+        out,
+        x.stride(0),
+        out.stride(0),
+        N=x.shape[-1],
+        eps=eps,
+        scalar_root=scalar_root,
+        BLOCK_SIZE=triton.next_power_of_2(x.shape[-1]),
+        num_warps=4,
+    )
+    return out
+
+
+@triton.jit
 def _gemma_dual_rmsnorm_residual_kernel(
     X1_ptr,
     W1_ptr,
@@ -160,6 +207,30 @@ def _gemma4_routing_kernel(
     tl.store(topk_ids_ptr + out_off, all_ids, mask=top_mask)
 
 
+@triton.jit
+def _gemma4_finish_routing_kernel(
+    topk_logits_ptr,
+    ids64_ptr,
+    per_expert_scale_ptr,
+    topk_weights_ptr,
+    topk_ids_ptr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    token_id = tl.program_id(0)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask = offs_k < K
+    offsets = token_id * K + offs_k
+    logits = tl.load(topk_logits_ptr + offsets, mask=mask, other=-float("inf"))
+    ids = tl.load(ids64_ptr + offsets, mask=mask, other=0)
+    max_logit = tl.max(logits, axis=0)
+    numerator = tl.where(mask, tl.exp(logits - max_logit), 0.0)
+    weights = numerator / tl.sum(numerator, axis=0)
+    scales = tl.load(per_expert_scale_ptr + ids, mask=mask, other=1.0).to(tl.float32)
+    tl.store(topk_weights_ptr + offsets, weights * scales, mask=mask)
+    tl.store(topk_ids_ptr + offsets, ids.to(tl.int32), mask=mask)
+
+
 def gemma4_fused_routing(
     logits: torch.Tensor,
     per_expert_scale: torch.Tensor,
@@ -183,9 +254,17 @@ def gemma4_fused_routing(
 
     if _is_hip_torch():
         topk_logits, ids64 = torch.topk(logits.float(), topk, dim=-1)
-        weights = torch.softmax(topk_logits, dim=-1)
-        weights = weights * per_expert_scale[ids64].float()
-        return weights.contiguous(), ids64.to(torch.int32).contiguous()
+        _gemma4_finish_routing_kernel[(tokens,)](
+            topk_logits,
+            ids64,
+            per_expert_scale,
+            topk_weights,
+            topk_ids,
+            K=topk,
+            BLOCK_K=triton.next_power_of_2(topk),
+            num_warps=1,
+        )
+        return topk_weights, topk_ids
 
     _gemma4_routing_kernel[(tokens,)](
         logits,

@@ -6,6 +6,17 @@ import pytest
 import torch
 
 
+def test_strix_halo_decode_config_is_shape_aware():
+    from freetoken.kernel.triton.attention import _select_decode_config
+
+    assert _select_decode_config(1, 8, 512, True) == (8, 32, 8, 1)
+    assert _select_decode_config(4, 8, 512, True) == (8, 32, 8, 1)
+    assert _select_decode_config(1, 2, 256, True) == (2, 32, 2, 1)
+    assert _select_decode_config(2, 2, 256, True) == (2, 16, 2, 1)
+    assert _select_decode_config(4, 8, 256, True) == (8, 16, 4, 2)
+    assert _select_decode_config(1, 8, 512, False) == (8, 32, 4, 2)
+
+
 def _reference_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,

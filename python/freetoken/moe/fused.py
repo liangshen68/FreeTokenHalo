@@ -12,6 +12,49 @@ logger = init_logger(__name__)
 
 _warned_torch_topk = False
 
+_DecodeConfig = Dict[str, int]
+_DecodeConfigs = Tuple[_DecodeConfig, _DecodeConfig]
+
+
+def get_strix_halo_decode_configs(
+    w1_shape: Tuple[int, ...],
+    w2_shape: Tuple[int, ...],
+    top_k: int,
+    tokens: int,
+) -> _DecodeConfigs | None:
+    """Return measured gfx1151 decode configs for known resident MoE shapes."""
+    num_experts, gate_up_dim, hidden_size = w1_shape
+    if w2_shape != (num_experts, hidden_size, gate_up_dim // 2) or top_k != 8:
+        return None
+
+    intermediate_size = gate_up_dim // 2
+    if (num_experts, hidden_size, intermediate_size) == (256, 2048, 512):
+        if tokens > 16:
+            return None
+        config = {
+            "BLOCK_SIZE_N": 8,
+            "BLOCK_SIZE_K": 512,
+            "num_warps": 8,
+        }
+        return config, config
+
+    if (num_experts, hidden_size, intermediate_size) == (128, 2816, 704):
+        if tokens > 4:
+            return None
+        return (
+            {
+                "BLOCK_SIZE_N": 8,
+                "BLOCK_SIZE_K": 256,
+                "num_warps": 8,
+            },
+            {
+                "BLOCK_SIZE_N": 32,
+                "BLOCK_SIZE_K": 64,
+                "num_warps": 4,
+            },
+        )
+    return None
+
 
 def _torch_fused_topk(
     gating_output: torch.Tensor,
@@ -382,18 +425,24 @@ def fused_experts_decode_impl(
         if hidden_states.device.index is not None
         else torch.cuda.current_device()
     )
+    configs = None
     if is_amd_strix_halo(device_index):
-        config = {
-            "BLOCK_SIZE_N": 8,
-            "BLOCK_SIZE_K": 512,
-            "num_warps": 8,
-        }
+        configs = get_strix_halo_decode_configs(w1.shape, w2.shape, top_k, M)
+    if configs is None:
+        if is_amd_strix_halo(device_index):
+            gate_config = down_config = {
+                "BLOCK_SIZE_N": 8,
+                "BLOCK_SIZE_K": 512,
+                "num_warps": 8,
+            }
+        else:
+            gate_config = down_config = {
+                "BLOCK_SIZE_N": 32,
+                "BLOCK_SIZE_K": 64,
+                "num_warps": 8,
+            }
     else:
-        config = {
-            "BLOCK_SIZE_N": 32,
-            "BLOCK_SIZE_K": 64,
-            "num_warps": 8,
-        }
+        gate_config, down_config = configs
 
     intermediate_cache1 = torch.empty(
         (M, top_k, gate_up_dim),
@@ -408,7 +457,7 @@ def fused_experts_decode_impl(
         topk_ids,
         apply_router_weight_on_input,
         False,
-        config,
+        gate_config,
         compute_type=hidden_states.dtype,
     )
 
@@ -433,7 +482,7 @@ def fused_experts_decode_impl(
         topk_ids,
         not apply_router_weight_on_input,
         True,
-        config,
+        down_config,
         compute_type=hidden_states.dtype,
     )
 
@@ -467,11 +516,10 @@ class FusedMoe(BaseMoeBackend):
             if hidden_states.device.index is not None
             else torch.cuda.current_device()
         )
-        expert_impl = (
-            fused_experts_decode_impl
-            if hidden_states.shape[0] <= 64 and is_amd_strix_halo(device_index)
-            else fused_experts_impl
-        )
+        use_decode = is_amd_strix_halo(device_index) and get_strix_halo_decode_configs(
+            w1.shape, w2.shape, topk, hidden_states.shape[0]
+        ) is not None
+        expert_impl = fused_experts_decode_impl if use_decode else fused_experts_impl
         return expert_impl(
             hidden_states,
             w1,

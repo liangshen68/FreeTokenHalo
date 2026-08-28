@@ -3,7 +3,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from freetoken.kernel.triton.gemma4_fused import gemma_dual_rmsnorm_residual_scalar
+from freetoken.kernel.triton.gemma4_fused import (
+    gemma4_rmsnorm_scale,
+    gemma_dual_rmsnorm_residual_scalar,
+)
 from freetoken.layers import BaseOP, GemmaRMSNorm, LinearReplicated, make_moe_layer
 from freetoken.models.blocks import GatedMLP
 
@@ -26,8 +29,21 @@ class Gemma4Router(BaseOP):
         self.gemma4_fused_routing = gemma4_fused_routing
 
     def forward(self, x: torch.Tensor):
-        h = self.norm.forward(x)
-        h = h * self.scale * self._scalar_root
+        from freetoken.kernel.backend import is_amd_strix_halo
+
+        device_index = (
+            x.device.index if x.device.index is not None else torch.cuda.current_device()
+        )
+        if is_amd_strix_halo(device_index):
+            h = gemma4_rmsnorm_scale(
+                x,
+                self.scale,
+                self._scalar_root,
+                self.norm.eps,
+            )
+        else:
+            h = self.norm.forward(x)
+            h = h * self.scale * self._scalar_root
         logits = self.proj.forward(h)
         return self.gemma4_fused_routing(
             logits,
@@ -62,9 +78,10 @@ class Gemma4MLP(BaseOP):
 
         topk_weights, topk_ids = self.router.forward(x)
         routed_in = self.pre_feedforward_layernorm_2.forward(x)
-        # routed_forward may mutate the ids in place (offload decode slot remap);
-        # keep the router's output intact.
-        routed = self.experts.routed_forward(routed_in, topk_weights, topk_ids.clone())
+        # Offload decode remaps expert ids to cache slots in place. Resident experts
+        # consume ids read-only, so avoid a device copy on every resident MoE layer.
+        routed_ids = topk_ids.clone() if self.experts.mutates_topk_ids else topk_ids
+        routed = self.experts.routed_forward(routed_in, topk_weights, routed_ids)
 
         return gemma_dual_rmsnorm_residual_scalar(
             shared,

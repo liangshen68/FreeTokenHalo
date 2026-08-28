@@ -94,6 +94,22 @@ def test_gemma_dual_rmsnorm_residual_scalar_matches_reference(
     torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("tokens", [1, 2, 4, 80])
+def test_gemma4_rmsnorm_scale_matches_reference(tokens: int):
+    from freetoken.kernel.triton.gemma4_fused import gemma4_rmsnorm_scale
+
+    torch.manual_seed(11)
+    hidden_size = 2816
+    x = torch.randn((tokens, hidden_size), device="cuda", dtype=torch.bfloat16)
+    scale = torch.randn((hidden_size,), device="cuda", dtype=torch.bfloat16)
+    scalar_root = hidden_size**-0.5
+
+    out = gemma4_rmsnorm_scale(x, scale, scalar_root, 1e-6)
+    ref = _ref_rmsnorm(x, None, 1e-6).float() * scale.float() * scalar_root
+
+    torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
+
+
 def test_gemma4_router_uses_sgl_kernel_topk_softmax_semantics():
     from freetoken.models.gemma4 import Gemma4Router
 

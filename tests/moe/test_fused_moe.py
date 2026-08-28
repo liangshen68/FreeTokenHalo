@@ -102,17 +102,50 @@ def test_strix_halo_fused_moe_dispatches_small_batches_to_decode(monkeypatch):
     monkeypatch.setattr(fused, "fused_topk", fake_topk)
     monkeypatch.setattr(fused, "fused_experts_decode_impl", fake_decode)
     monkeypatch.setattr(fused, "fused_experts_impl", fake_grouped)
+    monkeypatch.setattr(
+        fused,
+        "get_strix_halo_decode_configs",
+        lambda w1, w2, topk, batch: ({}, {}) if batch <= 4 else None,
+    )
 
     moe = fused.FusedMoe()
     w1 = torch.empty((2, 8, 4), device="cuda")
     w2 = torch.empty((2, 4, 4), device="cuda")
 
-    for batch in (4, 65):
+    for batch in (4, 5):
         hidden = torch.empty((batch, 4), device="cuda")
         logits = torch.empty((batch, 2), device="cuda")
         moe.forward(hidden, w1, w2, logits, topk=1, renormalize=True)
 
     assert calls == ["decode", "grouped"]
+
+
+def test_strix_halo_decode_configs_are_shape_and_batch_specific():
+    from freetoken.moe.fused import get_strix_halo_decode_configs
+
+    qwen_w1 = (256, 1024, 2048)
+    qwen_w2 = (256, 2048, 512)
+    qwen = get_strix_halo_decode_configs(qwen_w1, qwen_w2, 8, 16)
+    assert qwen is not None
+    assert qwen[0] == qwen[1] == {
+        "BLOCK_SIZE_N": 8,
+        "BLOCK_SIZE_K": 512,
+        "num_warps": 8,
+    }
+    assert get_strix_halo_decode_configs(qwen_w1, qwen_w2, 8, 17) is None
+
+    gemma_w1 = (128, 1408, 2816)
+    gemma_w2 = (128, 2816, 704)
+    gemma = get_strix_halo_decode_configs(gemma_w1, gemma_w2, 8, 4)
+    assert gemma is not None
+    assert gemma[0]["BLOCK_SIZE_K"] == 256
+    assert gemma[1] == {
+        "BLOCK_SIZE_N": 32,
+        "BLOCK_SIZE_K": 64,
+        "num_warps": 4,
+    }
+    assert get_strix_halo_decode_configs(gemma_w1, gemma_w2, 8, 5) is None
+    assert get_strix_halo_decode_configs((8, 64, 32), (8, 32, 32), 4, 1) is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

@@ -1005,3 +1005,259 @@ Tests:
 - `tests/kernels/test_e4m3_compat.py`
 - `tests/kernels/test_pinned_tensor.py`
 - `tests/moe/test_offload.py`
+
+## 2026-08-28 Strix Halo Model-Specific Kernel Tuning
+
+This pass optimized and validated the two requested real-weight workloads:
+
+```text
+ft serve --model /mnt/nas_share/models/Qwen/Qwen3.6-35B-A3B
+ft serve --model /mnt/nas_share/models/google/gemma-4-26B-A4B-it
+```
+
+All measurements in this section were made on the local Radeon 8060S
+(`gfx1151`, 20 CUs, 2 MiB L2) with PyTorch `2.11.0+rocm7.2` and Triton `3.6.0`.
+Each tuning sweep used a new `TRITON_CACHE_DIR` to prevent a stale compiled
+kernel from becoming a ghost baseline.
+
+### Radmind Consultation
+
+Before changing kernels, the local Radmind checkout at
+`/mnt/nas_share/develop/lshen/radmind-main` was consulted as requested. The
+root `README.md` and `index.md` were read first, followed by the connected
+entries for gfx1100 architecture guidance, kernel optimization workflow,
+register allocation, LDS patterns, debugging, three-level benchmarking,
+Triton GEMM patterns, graph capture, and end-to-end inference measurement.
+
+`MANIFEST.json` contained no relevant `status: validated` entries for this
+work. The applicable gfx1100 and Triton notes were `status: unverified`, so
+they were used only to form testable hypotheses. In particular, wave32
+occupancy, VGPR cliffs, narrower/wider tile tradeoffs, and graph-replay timing
+were measured on gfx1151 rather than assumed from gfx1100.
+
+Every selected kernel was measured at three levels:
+
+- HIP event timing
+- host wall-clock timing with synchronization
+- captured graph replay timing
+
+The final decision also required a full operation or real server measurement;
+isolated projection results were not accepted when they disagreed with the
+whole MoE layer.
+
+### Model Shapes
+
+Qwen3.6-35B-A3B routed experts:
+
+```text
+experts: 256
+top-k: 8
+hidden size: 2048
+expert intermediate size: 512
+gate/up: 2048 -> 1024
+down: 512 -> 2048
+activation: SiLU
+```
+
+Gemma 4 26B A4B routed experts and attention:
+
+```text
+layers: 30
+experts: 128
+top-k: 8
+hidden size: 2816
+expert intermediate size: 704
+gate/up: 2816 -> 1408
+down: 704 -> 2816
+activation: GELU-tanh
+sliding attention: q16 / kv8 / group2 / head_dim256 / window1024
+full attention: q16 / kv2 / group8 / head_dim512
+```
+
+### Shape-Aware MoE Dispatch
+
+Gemma computes routing outside `FusedMoe` and calls
+`MoELayer.routed_forward()`. The resident `_run_experts()` implementation
+previously always selected grouped MoE, bypassing the gfx1151 decode kernel.
+A shared `get_strix_halo_decode_configs()` policy now controls both entry
+points and restricts specialized launches to measured shapes.
+
+Selected policies:
+
+```text
+Qwen (E=256, H=2048, I=512, top-k=8):
+  direct decode for M <= 16
+  gate/up: BLOCK_SIZE_N=8, BLOCK_SIZE_K=512, num_warps=8
+  down:    BLOCK_SIZE_N=8, BLOCK_SIZE_K=512, num_warps=8
+  grouped MoE for M >= 17
+
+Gemma (E=128, H=2816, I=704, top-k=8):
+  direct decode for M <= 4
+  gate/up: BLOCK_SIZE_N=8,  BLOCK_SIZE_K=256, num_warps=8
+  down:    BLOCK_SIZE_N=32, BLOCK_SIZE_K=64,  num_warps=4
+  grouped MoE for M >= 5
+```
+
+Unknown shapes, non-top-8 models, CUDA, and non-gfx1151 ROCm devices keep the
+prior grouped/portable behavior.
+
+The initial Qwen projection-only sweep suggested separate batch-4 configs, but
+the full-layer test with routes distributed over a 32-expert working set
+rejected them. Representative graph-replay results in milliseconds:
+
+```text
+Qwen M=1:  current decode 0.308, candidate 0.330, grouped 0.874
+Qwen M=4:  current decode 0.917, candidate 1.501, grouped 2.091
+Qwen M=8:  current decode 1.173, candidate 1.618, grouped 2.283
+Qwen M=16: current decode 1.870, candidate 1.862, grouped 2.277
+Qwen M=24: current decode 2.760, candidate 2.424, grouped 2.269
+Qwen M=32: current decode 3.598, candidate 2.928, grouped 2.267
+```
+
+This is why the original Qwen projection configuration was retained and only
+the direct/grouped crossover changed from `M <= 64` to `M <= 16`.
+
+Gemma full-layer results depend strongly on expert diversity. With routes
+spread across 32 experts, representative graph-replay results were:
+
+```text
+Gemma M=1: tuned decode 0.423, old decode 0.426, grouped 0.564
+Gemma M=2: tuned decode 0.780, old decode 0.801, grouped 0.906
+Gemma M=4: tuned decode 1.500, old decode 1.663, grouped 1.568
+Gemma M=8: tuned decode 1.853, old decode 2.185, grouped 1.751
+```
+
+The production crossover is therefore `M <= 4`. A repeated-single-expert
+microbenchmark favored grouped MoE at M=4, but it was rejected as
+unrepresentative of a 128-expert top-8 router.
+
+### Gemma Router Optimizations
+
+Three launch/memory costs were removed from Gemma's decode path:
+
+1. Router RMSNorm and the learned vector/root scaling are fused into one
+   Triton kernel on gfx1151. At M=1 this reduced HIP event time from about
+   `0.01750 ms` to `0.01083 ms`.
+2. HIP retains `torch.topk(logits.float())` so tie selection stays exactly
+   compatible with PyTorch, but selected-logit softmax, per-expert scaling,
+   and int64-to-int32 ID conversion now run in one Triton finishing kernel.
+   The complete router measured about `0.0211 ms` at M=1.
+3. `topk_ids.clone()` is now conditional. Offload backends still receive a
+   private copy because they remap IDs in place; resident experts consume the
+   original read-only tensor, avoiding about `0.0022 ms` per layer.
+
+The existing all-in-one Triton router was not enabled on HIP because its bf16
+tie ordering differs from `torch.topk`. Numerical compatibility took priority
+over its approximately `0.0091 ms` isolated runtime.
+
+### Gemma Decode Attention Tuning
+
+The previous gfx1151 setting (`BLOCK_N=16`, four warps, two stages) was tuned
+for Qwen's 256-wide group-8 attention and was applied globally. Exact Gemma
+SWA and full-attention sweeps showed different optima.
+
+Selected stage-1 configurations:
+
+```text
+Gemma full attention (group=8, head_dim=512, all decode batches):
+  VALID_BLOCK_H=8, BLOCK_N=32, num_warps=8, num_stages=1
+
+Gemma SWA (group=2, head_dim=256):
+  batch 1:    VALID_BLOCK_H=2, BLOCK_N=32, num_warps=2, num_stages=1
+  batch >= 2: VALID_BLOCK_H=2, BLOCK_N=16, num_warps=2, num_stages=1
+
+Other gfx1151 attention shapes:
+  retain VALID_BLOCK_H=min(16, group), BLOCK_N=16, num_warps=4,
+  num_stages=2
+```
+
+Full-attention combined stage-1/stage-2 results, milliseconds:
+
+```text
+                         old config          selected config
+B=1, context=128       event 0.0547         event 0.0334
+B=1, context=1024      event 0.2150         event 0.1178
+B=1, context=8192      event 1.9445         event 0.9598
+B=4, context=128       event 0.0736         event 0.0547
+B=4, context=1024      event 0.3302         event 0.3204
+B=4, context=8192      event 3.0790         event 2.4182
+```
+
+For SWA at context 1024:
+
+```text
+B=1 old:      event 0.1189, wall 0.1181, graph 0.1226 ms
+B=1 selected: event 0.0683, wall 0.0641, graph 0.0648 ms
+B=2 old:      event 0.2718, wall 0.2707, graph 0.2757 ms
+B=2 selected: event 0.1098, wall 0.1102, graph 0.1058 ms
+B=4 old:      event 0.5030, wall 0.5044, graph 0.5142 ms
+B=4 selected: event 0.3112, wall 0.3098, graph 0.3162 ms
+```
+
+The poor 512-wide configurations exhibited severe runtime cliffs, consistent
+with excessive register pressure. For example, reducing the full-attention
+head tile to four did not improve occupancy enough to offset duplicated K/V
+work, and several two-warp wide-tile variants were much slower. Those configs
+were rejected.
+
+### Real-Weight Serving Validation
+
+Both exact user commands were launched with only host/port additions. On this
+machine `auto` selected resident `fused` MoE and `triton` attention for both
+models. CUDA graph capture completed for `[1, 2, 4]` without an allocation,
+capture, or Triton compilation error.
+
+Qwen3.6-35B-A3B:
+
+```text
+exact-output request: OK
+warm 63-token requests: 20.76, 21.45, 21.09 requested tok/s
+warm batch-4 aggregate: 60.71 requested tok/s
+long prompt: 4,818 input tokens + 2 output tokens, response OK, 4.85 s
+```
+
+Gemma 4 26B A4B IT:
+
+```text
+exact-output request: OK
+warm 63-token requests: 21.53, 22.55, 23.69 requested tok/s
+warm batch-4 aggregate: 63.90, 63.94 requested tok/s
+long prompt: 4,820 input tokens + 2 output tokens, response OK, 4.04 s
+```
+
+The pre-change Gemma baseline was `20.63-21.11 requested tok/s` at batch 1 and
+about `20.06 aggregate requested tok/s` at batch 4. The new warm results are
+approximately 7-15% faster at batch 1 and 3.2x faster at batch 4. The first
+request at a new concurrency shape was excluded from steady-state reporting
+because it paid one-time compilation/warmup cost; this was visible for both
+models and disappeared on repetition.
+
+### Validation Added And Repeated
+
+New tests cover:
+
+- exact Qwen and Gemma shape/batch MoE policy boundaries
+- selected versus fallback attention launch policies
+- fused Gemma router RMSNorm+scale numerical equivalence
+- existing HIP router tie semantics and output types
+- existing attention correctness across decode shapes
+- ROCm graph capture for fused decode MoE
+
+Final focused regression result for this pass:
+
+```text
+python -m pytest -q tests/kernels tests/engine tests/moe/test_fused_moe.py
+330 passed, 18 skipped
+```
+
+Files modified in this tuning pass:
+
+- `python/freetoken/moe/fused.py`
+- `python/freetoken/layers/moe.py`
+- `python/freetoken/models/gemma4/moe.py`
+- `python/freetoken/kernel/triton/gemma4_fused.py`
+- `python/freetoken/kernel/triton/attention.py`
+- `tests/moe/test_fused_moe.py`
+- `tests/kernels/test_gemma4_fused_ops.py`
+- `tests/kernels/test_triton_attention.py`
+- `freetoken_rocm.md`

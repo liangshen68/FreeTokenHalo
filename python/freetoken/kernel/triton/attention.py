@@ -11,6 +11,23 @@ _MAX_KV_SPLITS = 8
 _MIN_BLOCK_KV = 32
 
 
+def _select_decode_config(
+    batch: int,
+    group: int,
+    head_dim: int,
+    is_strix_halo: bool,
+) -> tuple[int, int, int, int]:
+    """Return ``(valid_block_h, block_n, num_warps, num_stages)``."""
+    valid_block_h = min(16, group)
+    if not is_strix_halo:
+        return valid_block_h, 32, 4, 2
+    if (group, head_dim) == (8, 512):
+        return 8, 32, 8, 1
+    if (group, head_dim) == (2, 256):
+        return 2, 32 if batch == 1 else 16, 2, 1
+    return valid_block_h, 16, 4, 2
+
+
 @functools.lru_cache(maxsize=None)
 def _optin_smem_bytes(device_index: int) -> int:
     """Per-block opt-in shared-memory budget for a CUDA device (0 if unavailable)."""
@@ -394,19 +411,15 @@ def decode_paged_attention(
     # valid_block_h = heads computed per program (drives the grid + head indexing); block_h =
     # power-of-two tile size for tl.arange. They differ only for non-power-of-two GQA groups
     # (e.g. 6), where block_h rounds up and the kernel masks the extra lanes.
-    valid_block_h = min(16, group)
-    block_h = triton.next_power_of_2(valid_block_h)
-    block_d = triton.next_power_of_2(head_dim)
-    block_dv = triton.next_power_of_2(head_dim)
     from freetoken.kernel.backend import is_amd_strix_halo
 
     device_index = q.device.index if q.device.index is not None else torch.cuda.current_device()
-    # gfx1151 has 20 CUs and a small L2. A narrower KV tile exposes more split-k
-    # parallelism and reduces per-program state for Qwen3.6's 256-wide heads.
-    # Sweeps at context lengths 128, 1024 and 8192 found BLOCK_N=16 consistently
-    # faster for both graph batch sizes 1 and 4.
-    block_n = 16 if is_amd_strix_halo(device_index) else 32
-
+    valid_block_h, block_n, num_warps, num_stages = _select_decode_config(
+        batch, group, head_dim, is_amd_strix_halo(device_index)
+    )
+    block_h = triton.next_power_of_2(valid_block_h)
+    block_d = triton.next_power_of_2(head_dim)
+    block_dv = triton.next_power_of_2(head_dim)
     _decode_grouped_stage1_kernel[
         (batch, triton.cdiv(num_q_heads, valid_block_h), max_kv_splits)
     ](
@@ -443,8 +456,8 @@ def decode_paged_attention(
         D=head_dim,
         DV=head_dim,
         SLIDING_WINDOW=sliding_window or 0,
-        num_warps=4,
-        num_stages=2,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     _decode_stage2_kernel[(batch, num_q_heads)](
         attn_logits,

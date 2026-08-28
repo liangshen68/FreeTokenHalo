@@ -49,7 +49,7 @@ uv pip install "freetoken[accel]"
 Or build from source:
 
 ```bash
-git clone https://github.com/FlashML-org/FreeToken.git && cd FreeToken
+git clone https://github.com/liangshen68/FreeTokenHalo.git && cd FreeTokenHalo
 uv venv && source .venv/bin/activate
 uv pip install -e ".[accel]"
 ```

@@ -5,7 +5,12 @@ import torch
 from freetoken.core import get_global_ctx
 from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.moe import is_offload_moe_backend
-from freetoken.moe.fused import fused_experts_decode_impl, fused_experts_impl, fused_topk
+from freetoken.moe.fused import (
+    fused_experts_decode_impl,
+    fused_experts_impl,
+    fused_topk,
+    get_strix_halo_decode_configs,
+)
 from freetoken.moe.offload_cache import OffloadMoeCache
 from freetoken.utils import div_even
 
@@ -27,6 +32,8 @@ _HYBRID_OVERLAP = os.getenv("FREETOKEN_HYBRID_OVERLAP", "1") != "0"
 
 
 class MoELayer(BaseOP):
+    mutates_topk_ids = False
+
     def __init__(
         self,
         num_experts: int,
@@ -103,7 +110,21 @@ class MoELayer(BaseOP):
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
         """Dense (in-GPU) expert compute for a precomputed routing decision."""
-        return fused_experts_impl(
+        from freetoken.kernel.backend import is_amd_strix_halo
+
+        device_index = (
+            hidden_states.device.index
+            if hidden_states.device.index is not None
+            else torch.cuda.current_device()
+        )
+        use_decode = is_amd_strix_halo(device_index) and get_strix_halo_decode_configs(
+            self.gate_up_proj.shape,
+            self.down_proj.shape,
+            topk_ids.shape[1],
+            hidden_states.shape[0],
+        ) is not None
+        expert_impl = fused_experts_decode_impl if use_decode else fused_experts_impl
+        return expert_impl(
             hidden_states,
             self.gate_up_proj,
             self.down_proj,
@@ -195,6 +216,8 @@ class MoELayer(BaseOP):
 
 
 class OffloadMoELayer(MoELayer):
+    mutates_topk_ids = True
+
     def __init__(
         self,
         layer_id: int,
